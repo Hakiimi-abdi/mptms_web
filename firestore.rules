@@ -1,0 +1,293 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Active account with one of the given roles.
+    function hasAnyRole(roles) {
+      let p = profile();
+      return signedIn() && p.active == true && p.role in roles;
+    }
+
+    function isAgent()   { return hasAnyRole(['agent']); }
+    function isStaff()   { return hasAnyRole(['staff']); }
+    function isAnyUser() { return hasAnyRole(['agent', 'staff']); }
+
+    function incoming() { return request.resource.data; }
+
+    function onlyFields(allowed) { return incoming().keys().hasOnly(allowed); }
+    function hasFields(required) { return incoming().keys().hasAll(required); }
+    function onlyChanges(allowed) {
+      return incoming().diff(resource.data).affectedKeys().hasOnly(allowed);
+    }
+    function isNow(v) { return v == request.time; }   // client sends serverTimestamp()
+    function validPhone(v) { return v is string && v.matches('^\\+[0-9]{8,15}$'); }
+    function validText(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
+    }
+
+    // Annual tax for a property, or -1 if the type combination is invalid.
+    function taxOf(h) {
+      return h.get('propertyType', '') == 'ganacsi_a' ? 120
+        : (h.get('propertyType', '') == 'ganacsi_b' ? 100
+        : (h.get('houseType', '') == 'sar_degan' ? 50
+        : (h.get('houseType', '') == 'bacweyne' ? 20 : -1)));
+    }
+
+    // The submitted payment must match the approved property it references.
+    function paymentMatchesHouse(d) {
+      let h = get(/databases/$(database)/documents/properties/$(d.houseId)).data;
+      return h.status == 'approved'
+        && d.ownerName == h.ownerName
+        && d.amount == taxOf(h);
+    }
+
+    // ---------- Users ----------
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+
+      allow create: if isStaff()
+        && onlyFields(['name', 'email', 'role', 'active', 'village', 'section',
+                       'createdBy', 'createdAt'])
+        && hasFields(['name', 'email', 'role', 'active', 'createdBy', 'createdAt'])
+        && validText(incoming().name, 2, 80)
+        && incoming().email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && incoming().role in ['agent', 'staff']
+        && incoming().active is bool
+        && (incoming().role == 'staff'
+            || ('village' in incoming() && 'section' in incoming()))
+        && (!('village' in incoming()) || validText(incoming().village, 1, 60))
+        && (!('section' in incoming()) || validText(incoming().section, 1, 60))
+        && incoming().createdBy == request.auth.uid
+        && isNow(incoming().createdAt);
+
+      // Staff cannot edit their own account.
+      allow update: if isStaff()
+        && uid != request.auth.uid
+        && onlyChanges(['name', 'role', 'active', 'village', 'section'])
+        && validText(incoming().name, 2, 80)
+        && incoming().role in ['agent', 'staff']
+        && incoming().active is bool;
+
+      allow delete: if false;
+    }
+
+    // ---------- Properties (document ID = house ID) ----------
+    match /properties/{houseId} {
+      allow read: if isAnyUser();
+
+      allow create: if isAgent()
+        && onlyFields(['houseId', 'gps', 'village', 'section', 'propertyClass',
+                       'houseType', 'propertyType', 'occupancyType',
+                       'ownerPresent', 'ownerName', 'status', 'createdBy',
+                       'createdAt'])
+        && hasFields(['houseId', 'gps', 'village', 'section', 'propertyClass',
+                      'occupancyType', 'ownerPresent', 'ownerName', 'status',
+                      'createdBy', 'createdAt'])
+        && (incoming().propertyClass == 'Vacant Land'
+            || (incoming().propertyClass == 'Residential'
+                && incoming().keys().hasAny(['houseType', 'propertyType']))
+            || (!(incoming().propertyClass in ['Vacant Land', 'Residential'])
+                && 'propertyType' in incoming()))
+        && (!('houseType' in incoming())
+            || incoming().houseType in ['sar_degan', 'bacweyne'])
+        && (!('propertyType' in incoming())
+            || incoming().propertyType in ['ganacsi_a', 'ganacsi_b'])
+        && houseId.matches('^[A-Z0-9-]{3,20}$')
+        && incoming().houseId == houseId
+        && incoming().gps is latlng
+        && validText(incoming().village, 1, 60)
+        && validText(incoming().section, 1, 60)
+        && incoming().propertyClass in ['Residential', 'Commercial', 'Industrial',
+             'Agricultural', 'Institutional', 'Vacant Land', 'Mixed-Use']
+        && incoming().occupancyType in ['owner', 'tenant']
+        && incoming().ownerPresent is bool
+        && validText(incoming().ownerName, 2, 100)
+        && incoming().status == 'pending'
+        && incoming().createdBy == request.auth.uid
+        && isNow(incoming().createdAt);
+
+      allow update: if isStaff() && (
+        // Approve or reject a new registration
+        (
+          resource.data.status == 'pending'
+          && incoming().status in ['approved', 'rejected']
+          && onlyChanges(['status', 'approvedBy', 'approvedAt', 'rejectReason'])
+          && incoming().approvedBy == request.auth.uid
+          && isNow(incoming().approvedAt)
+        )
+        ||
+        // Apply an approved change (house ID and GPS never change)
+        (
+          resource.data.status == 'approved'
+          && onlyChanges(['ownerName', 'houseType', 'propertyType',
+                          'occupancyType', 'ownerPresent', 'updatedBy',
+                          'updatedAt'])
+          && (resource.data.propertyClass == 'Vacant Land'
+              || incoming().keys().hasAny(['houseType', 'propertyType']))
+          && (!('houseType' in incoming())
+              || incoming().houseType in ['sar_degan', 'bacweyne'])
+          && (!('propertyType' in incoming())
+              || incoming().propertyType in ['ganacsi_a', 'ganacsi_b'])
+          && incoming().occupancyType in ['owner', 'tenant']
+          && validText(incoming().ownerName, 2, 100)
+          && incoming().updatedBy == request.auth.uid
+          && isNow(incoming().updatedAt)
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // ---------- Property change requests ----------
+    match /propertyChanges/{changeId} {
+      allow read: if isStaff()
+        || (isAgent() && resource.data.requestedBy == request.auth.uid);
+
+      allow create: if isAgent()
+        && onlyFields(['propertyId', 'proposedOwnerName', 'proposedHouseType',
+                       'status', 'requestedBy', 'requestedAt'])
+        && hasFields(['propertyId', 'status', 'requestedBy', 'requestedAt'])
+        && incoming().keys().hasAny(['proposedOwnerName', 'proposedHouseType'])
+        && incoming().status == 'pending'
+        && incoming().requestedBy == request.auth.uid
+        && isNow(incoming().requestedAt)
+        && get(/databases/$(database)/documents/properties/$(incoming().propertyId))
+             .data.status == 'approved';
+
+      allow update: if isStaff()
+        && resource.data.status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && onlyChanges(['status', 'reviewedBy', 'reviewedAt', 'reason'])
+        && incoming().reviewedBy == request.auth.uid
+        && isNow(incoming().reviewedAt);
+
+      allow delete: if false;
+    }
+
+    // ---------- Payments ----------
+    match /payments/{paymentId} {
+      allow read: if isStaff()
+        || (isAgent() && resource.data.submittedBy == request.auth.uid);
+
+      allow create: if isAgent()
+        && onlyFields(['houseId', 'ownerName', 'payerPhone', 'amount', 'currency',
+                       'taxYear', 'transferAt', 'status', 'submittedBy',
+                       'submittedAt'])
+        && hasFields(['houseId', 'ownerName', 'payerPhone', 'amount', 'currency',
+                      'taxYear', 'transferAt', 'status', 'submittedBy',
+                      'submittedAt'])
+        && incoming().houseId is string
+        && incoming().taxYear is int
+        && paymentId == incoming().houseId + '_' + string(incoming().taxYear)
+        && incoming().taxYear in [request.time.year(), request.time.year() - 1]
+        && exists(/databases/$(database)/documents/properties/$(incoming().houseId))
+        && paymentMatchesHouse(incoming())
+        && incoming().currency == 'USD'
+        && validPhone(incoming().payerPhone)
+        && incoming().transferAt is timestamp
+        && incoming().transferAt <= request.time + duration.value(10, 'm')
+        && incoming().transferAt > request.time - duration.value(400, 'd')
+        && incoming().status == 'pending'
+        && incoming().submittedBy == request.auth.uid
+        && isNow(incoming().submittedAt);
+
+      // Agents cannot edit after submission. Only staff decide.
+      allow update: if isStaff()
+        && resource.data.status in ['pending', 'flagged']
+        && incoming().status in ['verified', 'rejected', 'flagged']
+        && onlyChanges(['status', 'verifiedBy', 'verifiedAt', 'reason',
+                        'txKey', 'receiptNo'])
+        && incoming().verifiedBy == request.auth.uid
+        && isNow(incoming().verifiedAt);
+
+      allow delete: if false;
+    }
+
+    // ---------- Used bank transactions (document ID = transaction key) ----------
+    match /usedTransactions/{txKey} {
+      allow read: if isStaff();
+
+      // A second create with the same ID counts as an update, which is denied,
+      // so one bank transaction cannot verify two payments.
+      allow create: if isStaff()
+        && onlyFields(['paymentId', 'usedBy', 'usedAt'])
+        && hasFields(['paymentId', 'usedBy', 'usedAt'])
+        && incoming().usedBy == request.auth.uid
+        && isNow(incoming().usedAt);
+
+      allow update, delete: if false;
+    }
+
+    // ---------- Match results (one document per import run) ----------
+    match /matchResults/{runId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && incoming().createdBy == request.auth.uid
+        && isNow(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    // ---------- Audit log (append-only) ----------
+    match /auditLogs/{logId} {
+      allow read: if isStaff();
+
+      allow create: if isAnyUser()
+        && onlyFields(['actorUid', 'action', 'targetType', 'targetId',
+                       'at', 'details'])
+        && hasFields(['actorUid', 'action', 'targetType', 'targetId', 'at'])
+        && incoming().actorUid == request.auth.uid
+        && validText(incoming().action, 2, 60)
+        && incoming().get('details', {}) is map
+        && isNow(incoming().at);
+
+      allow update, delete: if false;
+    }
+
+    // ---------- Cases (complaints and appointment requests) ----------
+    match /cases/{caseId} {
+      allow read: if isStaff()
+        || (isAgent() && resource.data.submittedBy == request.auth.uid);
+
+      allow create: if isAgent()
+        && onlyFields(['houseId', 'category', 'complainantName',
+                       'complainantPhone', 'message', 'appointmentAt', 'status',
+                       'submittedBy', 'submittedAt'])
+        && hasFields(['houseId', 'category', 'complainantName',
+                      'complainantPhone', 'message', 'status', 'submittedBy',
+                      'submittedAt'])
+        && incoming().houseId is string
+        && exists(/databases/$(database)/documents/properties/$(incoming().houseId))
+        && validText(incoming().category, 1, 40)
+        && validText(incoming().complainantName, 2, 100)
+        && validPhone(incoming().complainantPhone)
+        && validText(incoming().message, 5, 1000)
+        && (!('appointmentAt' in incoming())
+            || (incoming().appointmentAt is timestamp
+                && incoming().appointmentAt > request.time
+                && incoming().appointmentAt < request.time + duration.value(60, 'd')))
+        && incoming().status == 'received'
+        && incoming().submittedBy == request.auth.uid
+        && isNow(incoming().submittedAt);
+
+      // Staff answer the case: status, reply and the confirmed visit time.
+      allow update: if isStaff()
+        && onlyChanges(['status', 'reply', 'scheduledAt', 'handledBy', 'handledAt'])
+        && incoming().status in ['received', 'scheduled', 'resolved']
+        && incoming().handledBy == request.auth.uid
+        && isNow(incoming().handledAt);
+
+      allow delete: if false;
+    }
+  }
+}
